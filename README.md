@@ -360,4 +360,83 @@ The combined available inventory across all buckets can never be reserved beyond
 This approach reduces contention compared with updating one inventory row for every purchase request.
 
 
+---
+
+## 6. Idempotency and Duplicate Request Prevention
+
+### 6.1 Problem
+
+During a flash sale, users may retry purchase requests because of network failures, slow responses or accidental repeated clicks.
+
+For example:
+
+1. A user sends a ticket reservation request.
+2. The backend successfully creates a reservation.
+3. The response is lost because of a network interruption.
+4. The user retries the same request.
+5. Without protection, the backend may create another reservation.
+
+This can cause duplicate reservations and unnecessarily consume inventory.
+
+### 6.2 Idempotency Key
+
+To prevent duplicate reservations, every purchase attempt includes a unique idempotency key.
+
+The frontend generates the key:
+
+```javascript
+const idempotencyKey = crypto.randomUUID();
+```
+
+The key is sent with the reservation request:
+
+```javascript
+const response = await axios.post(
+  "/api/tickets/reserve",
+  {
+    eventId: 101,
+    quantity: 1
+  },
+  {
+    headers: {
+      "Idempotency-Key": idempotencyKey
+    }
+  }
+);
+```
+
+The same key must be reused when retrying the same purchase attempt.
+
+A new purchase attempt should use a new key.
+
+### 6.3 Database Protection
+
+The reservation table stores the idempotency key and enforces uniqueness.
+
+```sql
+ALTER TABLE reservations
+ADD COLUMN idempotency_key VARCHAR(100) NOT NULL,
+ADD UNIQUE KEY unique_idempotency_key (idempotency_key);
+```
+
+In production, the key should be scoped to the authenticated user and operation, with a corresponding unique constraint.
+
+### 6.4 Request Handling
+
+The backend follows this process:
+
+1. Receive the purchase request and idempotency key.
+2. Check whether the key has already been processed.
+3. If the key is new, process the reservation.
+4. If the key already has a successful result, return the existing reservation.
+5. If the request is still processing, return an appropriate in-progress response.
+6. If the previous attempt failed, follow a defined retry policy.
+
+The idempotency record and reservation creation must be coordinated transactionally to avoid race conditions between simultaneous retries.
+
+### 6.5 Expected Result
+
+Repeated requests using the same idempotency key must not create multiple reservations or consume additional inventory.
+
+This makes purchase requests safe to retry during network interruptions and high traffic.
 
