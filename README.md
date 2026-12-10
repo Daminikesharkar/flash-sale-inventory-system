@@ -106,3 +106,40 @@ The system must provide the following guarantees:
 3. **Reliable Payment Processing:** Duplicate payment callbacks or retries must not create duplicate bookings or payment records.
 4. **Inventory Recovery:** Expired or failed reservations must eventually release their inventory.
 
+
+---
+
+## 3. Assumptions and Constraints
+
+### 3.1 Assumptions
+
+1. Each user can purchase a maximum of one ticket per request.
+2. The initial event inventory contains 10,000 tickets.
+3. Approximately 50,000 users may attempt to purchase tickets concurrently.
+4. The flash sale remains open for a 3-second initial allocation window.
+5. A successful reservation holds inventory for 5 minutes.
+6. Payment processing happens asynchronously and may take longer than the initial flash-sale window.
+7. A reservation becomes a confirmed booking only after successful payment verification.
+8. Expired or failed reservations must release their inventory.
+9. Users must be authenticated before making purchase requests.
+
+### 3.2 Constraints
+
+- Inventory must never be oversold.
+- The system must avoid unnecessary full-table database locks.
+- Duplicate requests must not create duplicate reservations.
+- Payment callbacks may be delivered more than once.
+- Application servers may fail while processing requests.
+- The system must recover inventory from expired reservations.
+- The design must support horizontal scaling as traffic increases.
+
+### 3.3 Reservation Expiry Policy
+
+A ticket reservation is valid for a limited period of 5 minutes.
+
+If payment is successfully verified while the reservation is valid, the reservation is converted into a confirmed booking.
+
+If the reservation expires without successful payment, the inventory is released back to the available pool.
+
+Late payment responses must be handled carefully to prevent confirming expired reservations or creating duplicate bookings.
+
