@@ -1933,3 +1933,180 @@ Important metrics:
 **Key principle:** Horizontal scaling handles incoming requests, inventory bucketing reduces database contention, and atomic MySQL transactions protect inventory correctness.
 
 
+## 14. Failure Scenarios, Fault Tolerance, and Recovery
+
+A flash-sale system must remain reliable even when individual components fail.
+
+The system should prevent overselling, preserve confirmed bookings, and recover safely from temporary infrastructure failures.
+
+### 14.1 API Instance Failure
+
+**Scenario:**
+
+A Node.js API instance crashes while processing reservation requests.
+
+**Solution:**
+
+- The load balancer detects the unhealthy instance.
+- New requests are routed to healthy instances.
+- Since API instances are stateless, another instance can process subsequent requests.
+- Reservation state is maintained in MySQL rather than application memory.
+
+If the API crashes during a database transaction, MySQL rolls back an uncommitted transaction when the connection closes.
+
+If the transaction committed but the response was lost, the client can retry using the same idempotency key and retrieve the existing reservation.
+
+### 14.2 MySQL Failure
+
+**Scenario:**
+
+The MySQL primary becomes unavailable during the flash sale.
+
+**Solution:**
+
+- Stop accepting new reservation writes while the database is unavailable.
+- Return a temporary service-unavailable response.
+- Use database health checks and monitoring.
+- Restore service through the configured database failover process.
+- Retry requests only after database health is restored.
+
+A highly available MySQL deployment can use replication and automated or controlled failover.
+
+However, failover must account for replication lag and possible loss of recently acknowledged transactions.
+
+The system must not assume that every replica contains every committed write unless the replication and acknowledgment guarantees support that assumption.
+
+Inventory reservation should remain unavailable until the new primary is safe to accept writes.
+
+### 14.3 Redis Failure
+
+**Scenario:**
+
+Redis becomes unavailable during the sale.
+
+**Solution:**
+
+- Cached event information can fall back to MySQL when database capacity allows.
+- Rate limiting can fall back to gateway-level or application-level protection.
+- Temporary queue functionality may be paused or degraded.
+- Reservation correctness remains protected by MySQL transactions.
+
+Redis failure must never cause the application to assume that more tickets are available.
+
+### 14.4 Kafka Failure
+
+**Scenario:**
+
+Kafka becomes temporarily unavailable after a booking is confirmed.
+
+**Solution:**
+
+- The booking transaction remains committed in MySQL.
+- The corresponding event remains in the outbox table.
+- The outbox publisher retries publication after Kafka becomes available.
+- Consumers resume processing pending messages.
+
+This prevents Kafka downtime from losing booking events.
+
+### 14.5 Payment Gateway Failure
+
+**Scenario:**
+
+The payment gateway is unavailable or responds slowly.
+
+**Solution:**
+
+- Do not confirm the booking without verified payment.
+- Keep the reservation pending until its expiry time.
+- Allow payment-order creation to be retried while the reservation is valid.
+- Use payment gateway timeouts.
+- Reconcile uncertain payment outcomes using gateway APIs and webhooks.
+
+If payment succeeds but the webhook is delayed, the backend should retrieve or verify the payment status with the gateway before making a final decision.
+
+If the reservation has already expired and inventory has been released, a successful late payment must be refunded or otherwise compensated.
+
+### 14.6 Background Worker Failure
+
+**Scenario:**
+
+An expiry worker or outbox publisher crashes.
+
+**Solution:**
+
+For reservation expiry:
+
+- Unprocessed expired reservations remain in MySQL.
+- Another worker can process them.
+- Row-level locking and conditional status transitions prevent duplicate inventory restoration.
+
+For outbox publishing:
+
+- Unpublished events remain in MySQL.
+- Another publisher can retry them.
+- Consumers deduplicate events using their unique event IDs.
+
+Workers should be restartable and safe to execute repeatedly.
+
+### 14.7 Network Failure During Reservation
+
+**Scenario:**
+
+The user submits a reservation request, but the network connection drops before the response reaches the browser.
+
+The backend may already have committed the reservation.
+
+**Solution:**
+
+- The frontend retries using the same idempotency key.
+- The backend checks for an existing reservation.
+- If the reservation exists, it returns the existing result.
+- It does not decrement inventory again.
+
+This is why idempotency is critical for high-concurrency purchase flows.
+
+### 14.8 Failure Recovery Matrix
+
+| Component | Failure | Recovery strategy |
+|---|---|---|
+| Node.js API | Instance crash | Load balancer routes traffic to healthy instances. |
+| MySQL | Primary unavailable | Failover to a safe primary; temporarily reject writes. |
+| Redis | Cache unavailable | Controlled fallback and degraded functionality. |
+| Kafka | Broker unavailable | Keep events in the outbox and retry. |
+| Payment gateway | Timeout or outage | Verify payment status and retry safely. |
+| Expiry worker | Worker crash | Another worker processes pending expired reservations. |
+| Outbox publisher | Publisher crash | Pending events are published after restart. |
+| Client network | Response lost | Retry using the same idempotency key. |
+
+### 14.9 Graceful Degradation
+
+When the system is under severe load or infrastructure is partially unavailable, non-critical functionality can be temporarily degraded.
+
+Examples:
+
+- Disable non-essential analytics.
+- Delay email and SMS notifications.
+- Serve cached event details where safe.
+- Pause waiting-room admission if downstream capacity is unavailable.
+- Reject new reservations temporarily when MySQL cannot safely process writes.
+
+The system should prioritize:
+
+1. Inventory consistency.
+2. Payment and booking correctness.
+3. Reservation processing.
+4. Notifications and analytics.
+
+### 14.10 Important Design Guarantees
+
+- An API instance failure does not lose committed reservation state.
+- A lost HTTP response does not create duplicate reservations.
+- Redis failure does not affect inventory correctness.
+- Kafka failure does not lose committed booking events.
+- Worker restarts do not release inventory twice.
+- Payment gateway failures do not create unverified bookings.
+- Database failover does not proceed without considering transaction durability.
+
+**Key principle:** Every critical operation must be recoverable, idempotent, and safe to retry.
+
+
