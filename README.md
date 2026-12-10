@@ -1213,5 +1213,254 @@ The transactional outbox pattern is used to reliably publish booking events to K
 - Notifications and other non-critical operations run asynchronously.
 
 
+## 11. Transactional Outbox Pattern and Kafka Integration
+
+After a booking is confirmed, the system needs to publish events to Kafka for asynchronous processing.
+
+For example:
+
+- Booking confirmation notifications.
+- Email and SMS delivery.
+- Ticket generation.
+- Analytics and reporting.
+- Booking activity tracking.
+
+Publishing events directly to Kafka after a database transaction introduces a dual-write problem.
+
+### 11.1 The Dual-Write Problem
+
+Consider this sequence:
+
+1. MySQL successfully commits a booking.
+2. The application attempts to publish `BOOKING_CONFIRMED` to Kafka.
+3. Kafka is temporarily unavailable.
+4. The event is lost even though the booking exists.
+
+The booking is saved, but downstream services never receive the event.
+
+We solve this using the **Transactional Outbox Pattern**.
+
+### 11.2 How the Outbox Pattern Works
+
+Instead of publishing directly to Kafka inside the booking API:
+
+1. The backend starts a MySQL transaction.
+2. It updates the reservation status to `CONFIRMED`.
+3. It updates the payment status to `SUCCESS`.
+4. It inserts the booking record.
+5. It inserts a corresponding event into the `outbox_events` table.
+6. It commits the transaction.
+
+The booking and its event are persisted atomically.
+
+A separate background publisher reads pending events from the outbox table and publishes them to Kafka.
+
+### 11.3 Outbox Table Design
+
+```sql
+CREATE TABLE outbox_events (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    event_id VARCHAR(100) NOT NULL,
+    aggregate_type VARCHAR(100) NOT NULL,
+    aggregate_id BIGINT NOT NULL,
+    event_type VARCHAR(100) NOT NULL,
+    payload JSON NOT NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    published_at DATETIME DEFAULT NULL,
+
+    UNIQUE KEY unique_event_id (event_id),
+    INDEX idx_outbox_status_created (status, created_at)
+);
+```
+
+Column descriptions:
+
+| Column | Purpose |
+|---|---|
+| event_id | Unique identifier for the event. |
+| aggregate_type | Entity type, such as BOOKING. |
+| aggregate_id | ID of the associated booking. |
+| event_type | Event name, such as BOOKING_CONFIRMED. |
+| payload | Event data stored as JSON. |
+| status | Publication status. |
+| created_at | Event creation timestamp. |
+| published_at | Successful publication timestamp. |
+
+### 11.4 Saving the Event with the Booking
+
+The booking transaction also inserts an outbox event.
+
+```sql
+START TRANSACTION;
+
+-- Confirm reservation.
+UPDATE reservations
+SET status = 'CONFIRMED'
+WHERE id = 501
+  AND status = 'PENDING';
+
+-- Application verifies exactly one row was updated.
+
+-- Update payment.
+UPDATE payments
+SET status = 'SUCCESS'
+WHERE id = 1001
+  AND reservation_id = 501;
+
+-- Create booking.
+INSERT INTO bookings (
+    reservation_id,
+    user_id,
+    event_id,
+    status
+)
+VALUES (
+    501,
+    5001,
+    101,
+    'CONFIRMED'
+);
+
+-- Save event in the same transaction.
+INSERT INTO outbox_events (
+    event_id,
+    aggregate_type,
+    aggregate_id,
+    event_type,
+    payload
+)
+VALUES (
+    'evt-booking-501',
+    'BOOKING',
+    501,
+    'BOOKING_CONFIRMED',
+    JSON_OBJECT(
+        'reservationId', 501,
+        'userId', 5001,
+        'eventId', 101
+    )
+);
+
+COMMIT;
+```
+
+If any operation fails, the transaction rolls back. This ensures that a booking cannot be committed without its corresponding outbox event.
+
+### 11.5 Outbox Publisher
+
+A separate Node.js background worker periodically fetches pending events.
+
+Its responsibilities are:
+
+1. Read unpublished events from MySQL.
+2. Publish each event to Kafka.
+3. Wait for Kafka's acknowledgment.
+4. Mark the event as `PUBLISHED`.
+5. Retry transient failures.
+
+Simplified publishing logic:
+
+```js
+async function publishOutboxEvents() {
+  const events = await getPendingOutboxEvents();
+
+  for (const event of events) {
+    try {
+      await kafkaProducer.send({
+        topic: "booking-events",
+        messages: [
+          {
+            key: String(event.aggregate_id),
+            value: JSON.stringify({
+              eventId: event.event_id,
+              eventType: event.event_type,
+              payload: event.payload
+            })
+          }
+        ]
+      });
+
+      await markEventAsPublished(event.id);
+    } catch (error) {
+      console.error("Failed to publish event:", error);
+      // Leave the event pending for retry.
+    }
+  }
+}
+```
+
+This is simplified application logic. A production publisher should also claim events safely when multiple publisher instances run concurrently.
+
+For example, it can use MySQL 8 `FOR UPDATE SKIP LOCKED` with short transactions to claim batches of pending events. It should not hold database row locks while waiting for Kafka.
+
+### 11.6 Handling Duplicate Event Publication
+
+There is an important failure scenario:
+
+1. Publisher sends an event to Kafka.
+2. Kafka successfully acknowledges it.
+3. Publisher crashes before updating the outbox status.
+4. Publisher restarts and sends the same event again.
+
+This can produce duplicate messages.
+
+The transactional outbox pattern provides reliable event delivery, but it does not guarantee exactly-once delivery across MySQL and Kafka.
+
+We handle this using idempotent consumers.
+
+Each event has a unique `event_id`. Consumers maintain a record of processed event IDs and ignore events they have already processed.
+
+Example consumer deduplication table:
+
+```sql
+CREATE TABLE processed_events (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    event_id VARCHAR(100) NOT NULL,
+    processed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY unique_processed_event (event_id)
+);
+```
+
+The consumer should record the event ID and apply its database changes in the same transaction. This prevents duplicate processing when the same event is delivered again.
+
+For external actions such as sending emails, use provider idempotency support where available or maintain delivery records and retry carefully.
+
+### 11.7 Kafka Consumers
+
+Different consumer groups can process booking events independently.
+
+For example:
+
+| Consumer | Responsibility |
+|---|---|
+| Notification Consumer | Sends booking confirmation emails and SMS. |
+| Ticket Consumer | Generates ticket details or QR codes. |
+| Analytics Consumer | Updates sales and booking metrics. |
+
+Kafka allows these consumers to process events asynchronously without slowing down the critical reservation and booking APIs.
+
+### 11.8 Failure Handling
+
+| Failure | System behavior |
+|---|---|
+| MySQL transaction fails | Booking and outbox event both roll back. |
+| Kafka is unavailable | Events remain pending in MySQL. |
+| Publisher crashes before publishing | Event remains available for retry. |
+| Publisher crashes after Kafka acknowledgment | Event may be published again; consumer deduplication handles it. |
+| Consumer crashes | Kafka can redeliver the uncommitted message. |
+| Consumer receives duplicate event | Processed event ID prevents duplicate database effects. |
+
+### 11.9 Important Design Guarantees
+
+- Booking and event creation are atomic within MySQL.
+- Kafka downtime does not cause booking events to be lost.
+- Pending events can be retried after publisher failures.
+- Duplicate event delivery is handled through idempotent consumers.
+- Background processing does not block the booking API.
+- Multiple publishers and consumers can scale horizontally.
+
+**Key principle:** MySQL remains the source of truth for bookings. Kafka distributes events, while the transactional outbox ensures that committed booking changes have corresponding events waiting to be published.
+
 
 
