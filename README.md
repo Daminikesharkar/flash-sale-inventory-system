@@ -1670,3 +1670,266 @@ If the database is already under heavy load, the system should not send unlimite
 **Key principle:** Redis protects the system from unnecessary work, while MySQL guarantees inventory correctness.
 
 
+## 13. Handling 50,000 Concurrent Requests and Database Scalability
+
+The system is designed around an initial workload assumption of:
+
+- 50,000 concurrent users attempting to purchase tickets.
+- 10,000 tickets available.
+- A 3-second initial sale window.
+- One ticket per reservation request.
+
+The primary challenge is processing high request volume without overwhelming the database or compromising inventory consistency.
+
+### 13.1 Horizontal Scaling of Node.js APIs
+
+The application uses multiple stateless Node.js and Express instances behind a load balancer.
+
+Example:
+
+```text
+                  Users
+                    |
+                    v
+              Load Balancer
+                    |
+          +---------+---------+
+          |         |         |
+          v         v         v
+        API 1     API 2     API N
+          |         |         |
+          +---------+---------+
+                    |
+              Redis / MySQL
+```
+
+Each API instance can independently process requests.
+
+Because application instances do not store critical reservation state in local memory, requests can be handled by different instances without losing consistency.
+
+This allows horizontal scaling based on incoming traffic.
+
+### 13.2 Inventory Bucketing
+
+A single inventory row can become a database hotspot because every reservation attempts to update the same row.
+
+To reduce contention, the 10,000 tickets are divided into 100 inventory buckets.
+
+Each bucket initially contains 100 tickets.
+
+| Property | Value |
+|---|---:|
+| Total tickets | 10,000 |
+| Number of buckets | 100 |
+| Tickets per bucket | 100 |
+
+Each reservation attempts an atomic conditional update against one bucket.
+
+```sql
+UPDATE inventory_buckets
+SET available_tickets = available_tickets - 1
+WHERE id = ?
+  AND available_tickets >= 1;
+```
+
+If one row is updated, the ticket has been allocated within the current transaction.
+
+If zero rows are updated, the bucket is empty or unavailable, and the application can try another bucket.
+
+The inventory update and reservation insertion must happen in the same transaction.
+
+### 13.3 Distributing Requests Across Buckets
+
+The application should avoid sending all requests to the same bucket.
+
+Possible bucket-selection strategies include:
+
+- Random bucket selection.
+- Round-robin bucket selection.
+- Hash-based bucket selection.
+- Randomized starting points followed by bounded attempts.
+
+For this design, randomized bucket selection with bounded retries is a reasonable starting point.
+
+The application must stop retrying when its configured attempt limit is reached.
+
+It should not repeatedly scan all buckets for every failed request.
+
+A bounded retry limit protects the database from excessive queries when inventory is nearly exhausted.
+
+### 13.4 Database Connection Pooling
+
+Creating a new MySQL connection for every request is expensive.
+
+Each Node.js instance should use a connection pool.
+
+Benefits:
+
+- Reuses existing database connections.
+- Reduces connection creation overhead.
+- Controls the number of concurrent database operations.
+- Prevents uncontrolled connection growth.
+
+Connection-pool sizes must be configured across all application instances.
+
+For example, if there are 10 API instances and each allows 50 database connections, the database may receive up to 500 application connections.
+
+The total connection limit must remain within the database's capacity.
+
+### 13.5 Keep Database Transactions Short
+
+Long-running transactions increase lock contention and reduce throughput.
+
+The reservation transaction should contain only the critical operations:
+
+1. Select or attempt an inventory bucket.
+2. Atomically decrement available inventory.
+3. Insert the reservation.
+4. Commit.
+
+Avoid performing these operations while holding database locks:
+
+- Payment gateway API calls.
+- Sending emails.
+- Sending SMS.
+- Publishing directly to Kafka.
+- Other external network requests.
+
+These operations should happen outside the critical transaction or asynchronously.
+
+### 13.6 Bounded Retries and Deadlock Handling
+
+Under high concurrency, database transactions may encounter:
+
+- Deadlocks.
+- Lock wait timeouts.
+- Temporary database errors.
+- Empty inventory buckets.
+
+The application should use bounded retries with a small randomized delay for retryable database errors.
+
+Example:
+
+```js
+async function reserveWithRetries(eventId, userId, idempotencyKey) {
+  const maxAttempts = 5;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await reserveFromAvailableBucket({
+        eventId,
+        userId,
+        idempotencyKey
+      });
+    } catch (error) {
+      if (!isRetryableDatabaseError(error)) {
+        throw error;
+      }
+
+      if (attempt === maxAttempts) {
+        throw error;
+      }
+
+      const delay = Math.floor(Math.random() * 50) + 10;
+
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+}
+```
+
+This is illustrative pseudocode. Production code should distinguish an empty bucket from a retryable database error and should never blindly retry a transaction whose outcome is uncertain without first resolving its idempotency key.
+
+### 13.7 Database Indexing
+
+Indexes help the database locate records efficiently.
+
+Important indexes include:
+
+| Table | Index | Purpose |
+|---|---|---|
+| inventory_buckets | `(event_id, bucket_number)` UNIQUE | Locate event buckets. |
+| reservations | `(user_id, event_id, idempotency_key)` UNIQUE | Prevent duplicate requests. |
+| reservations | `(status, expires_at)` | Find expired reservations. |
+| bookings | `(reservation_id)` UNIQUE | Prevent duplicate bookings. |
+| payments | `(gateway_payment_id)` UNIQUE | Identify gateway payments. |
+| outbox_events | `(status, created_at)` | Find unpublished events. |
+
+Indexes should be validated with actual query plans and production-like workloads because unnecessary indexes increase write overhead.
+
+### 13.8 Read and Write Separation
+
+Read-heavy operations, such as retrieving event information, can be served from Redis.
+
+If required, MySQL read replicas can handle suitable read queries.
+
+However, critical operations must use the authoritative database primary:
+
+- Inventory reservation.
+- Reservation confirmation.
+- Inventory restoration.
+- Booking creation.
+- Payment state transitions.
+
+Do not use potentially stale replica data to decide whether a ticket can be reserved.
+
+### 13.9 Backpressure and Overload Protection
+
+The system must avoid accepting more database work than it can safely process.
+
+Possible protections:
+
+- Load-balancer request limits.
+- API rate limiting.
+- Waiting-room admission control.
+- Bounded application queues.
+- Database connection-pool limits.
+- Request timeouts.
+- Temporary `503 Service Unavailable` responses when capacity is exhausted.
+
+When overloaded, the system should reject or defer excess work rather than allow unlimited requests to accumulate.
+
+### 13.10 Load Testing Strategy
+
+The proposed workload must be validated through load testing before claiming the system can meet the target.
+
+Test scenarios:
+
+| Scenario | Purpose |
+|---|---|
+| 10,000 concurrent requests | Measure normal flash-sale behavior. |
+| 50,000 concurrent requests | Test the target traffic assumption. |
+| All 10,000 tickets reserved | Verify sold-out behavior. |
+| More than 10,000 reservation attempts | Verify no overselling. |
+| Duplicate requests | Verify idempotency. |
+| MySQL latency increase | Measure degradation behavior. |
+| Redis unavailable | Verify fallback behavior. |
+| API instance failure | Verify horizontal resilience. |
+
+Important metrics:
+
+- Requests per second.
+- Successful reservations.
+- Failed reservation attempts.
+- API p50, p95, and p99 latency.
+- MySQL transaction latency.
+- Database lock waits and deadlocks.
+- Connection-pool utilization.
+- Redis latency and error rate.
+- Number of tickets allocated.
+- Number of duplicate booking attempts.
+
+### 13.11 Important Design Guarantees
+
+- API instances can scale horizontally.
+- Inventory updates are distributed across multiple bucket rows.
+- Database transactions remain short.
+- Database connections are controlled through pooling.
+- Retry attempts are bounded.
+- Critical inventory decisions use the MySQL primary.
+- Excess traffic is controlled through backpressure.
+- Load testing validates throughput and correctness.
+
+**Key principle:** Horizontal scaling handles incoming requests, inventory bucketing reduces database contention, and atomic MySQL transactions protect inventory correctness.
+
+
