@@ -440,3 +440,265 @@ Repeated requests using the same idempotency key must not create multiple reserv
 
 This makes purchase requests safe to retry during network interruptions and high traffic.
 
+
+---
+
+## 7. Database Design
+
+MySQL is used as the primary database and source of truth for inventory, reservations, bookings and payment records.
+
+### 7.1 Database Tables
+
+The system uses five main tables:
+
+1. **events:** Stores concert details and total ticket capacity.
+2. **inventory_buckets:** Divides event inventory into smaller independent buckets.
+3. **reservations:** Stores temporary ticket reservations and expiry information.
+4. **bookings:** Stores confirmed ticket purchases.
+5. **payments:** Stores payment attempts and gateway transaction references.
+
+### 7.2 Table Structure
+
+#### Events
+
+Stores information about each concert.
+
+| Column | Description |
+|---|---|
+| id | Primary key |
+| name | Concert name |
+| total_tickets | Total ticket capacity |
+| sale_starts_at | Sale start time |
+| sale_ends_at | Sale end time |
+| status | Upcoming, active or completed |
+
+#### Inventory Buckets
+
+Stores available ticket counts for each inventory bucket.
+
+| Column | Description |
+|---|---|
+| id | Primary key |
+| event_id | Associated event |
+| bucket_number | Bucket identifier |
+| capacity | Initial bucket capacity |
+| available_tickets | Remaining tickets |
+
+#### Reservations
+
+Stores temporary ticket reservations.
+
+| Column | Description |
+|---|---|
+| id | Reservation ID |
+| user_id | User who reserved the ticket |
+| event_id | Associated event |
+| bucket_id | Inventory bucket |
+| idempotency_key | Prevents duplicate purchase attempts |
+| status | Pending, confirmed, expired or cancelled |
+| expires_at | Reservation expiry time |
+| created_at | Reservation creation time |
+
+#### Bookings
+
+Stores confirmed ticket purchases.
+
+| Column | Description |
+|---|---|
+| id | Booking ID |
+| reservation_id | Original reservation |
+| user_id | User who purchased the ticket |
+| event_id | Associated event |
+| status | Confirmed or cancelled |
+| created_at | Booking creation time |
+
+#### Payments
+
+Stores payment attempts and transaction details.
+
+| Column | Description |
+|---|---|
+| id | Payment record ID |
+| reservation_id | Associated reservation |
+| gateway_payment_id | Payment gateway reference |
+| amount | Payment amount |
+| status | Pending, successful or failed |
+| created_at | Payment creation time |
+
+### 7.3 Database Relationships
+
+- One event has many inventory buckets.
+- One event can have many reservations.
+- One inventory bucket can be associated with many reservations.
+- One reservation can produce at most one booking.
+- One reservation can have multiple payment attempts.
+
+A reservation represents a temporary inventory hold, whereas a booking represents a confirmed purchase.
+
+```mermaid
+erDiagram
+    EVENTS ||--o{ INVENTORY_BUCKETS : contains
+    EVENTS ||--o{ RESERVATIONS : has
+    INVENTORY_BUCKETS ||--o{ RESERVATIONS : allocated_from
+    RESERVATIONS ||--o| BOOKINGS : produces
+    RESERVATIONS ||--o{ PAYMENTS : has_attempts
+
+    EVENTS {
+        bigint id PK
+        varchar name
+        int total_tickets
+        datetime sale_starts_at
+        datetime sale_ends_at
+        varchar status
+    }
+
+    INVENTORY_BUCKETS {
+        bigint id PK
+        bigint event_id FK
+        int bucket_number
+        int capacity
+        int available_tickets
+    }
+
+    RESERVATIONS {
+        bigint id PK
+        bigint user_id
+        bigint event_id FK
+        bigint bucket_id FK
+        varchar idempotency_key
+        varchar status
+        datetime expires_at
+    }
+
+    BOOKINGS {
+        bigint id PK
+        bigint reservation_id FK
+        bigint user_id
+        bigint event_id FK
+        varchar status
+    }
+
+    PAYMENTS {
+        bigint id PK
+        bigint reservation_id FK
+        varchar gateway_payment_id
+        decimal amount
+        varchar status
+    }
+```
+
+### 7.4 MySQL Schema
+
+#### Events Table
+
+```sql
+CREATE TABLE events (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    name VARCHAR(255) NOT NULL,
+    total_tickets INT NOT NULL,
+    sale_starts_at DATETIME NOT NULL,
+    sale_ends_at DATETIME NOT NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'UPCOMING'
+);
+```
+
+#### Inventory Buckets Table
+
+```sql
+CREATE TABLE inventory_buckets (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    event_id BIGINT NOT NULL,
+    bucket_number INT NOT NULL,
+    capacity INT NOT NULL,
+    available_tickets INT NOT NULL,
+
+    UNIQUE KEY unique_event_bucket (event_id, bucket_number),
+
+    CHECK (available_tickets >= 0),
+    CHECK (available_tickets <= capacity),
+
+    FOREIGN KEY (event_id) REFERENCES events(id)
+);
+```
+
+#### Reservations Table
+
+```sql
+CREATE TABLE reservations (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    user_id BIGINT NOT NULL,
+    event_id BIGINT NOT NULL,
+    bucket_id BIGINT NOT NULL,
+    idempotency_key VARCHAR(100) NOT NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+    expires_at DATETIME NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+
+    UNIQUE KEY unique_user_request
+        (user_id, event_id, idempotency_key),
+
+    INDEX idx_expired_reservations (status, expires_at),
+
+    FOREIGN KEY (event_id) REFERENCES events(id),
+    FOREIGN KEY (bucket_id) REFERENCES inventory_buckets(id)
+);
+```
+
+#### Bookings Table
+
+```sql
+CREATE TABLE bookings (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    reservation_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    event_id BIGINT NOT NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'CONFIRMED',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+
+    UNIQUE KEY unique_reservation_booking (reservation_id),
+
+    FOREIGN KEY (reservation_id) REFERENCES reservations(id),
+    FOREIGN KEY (event_id) REFERENCES events(id)
+);
+```
+
+#### Payments Table
+
+```sql
+CREATE TABLE payments (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    reservation_id BIGINT NOT NULL,
+    gateway_payment_id VARCHAR(150) UNIQUE,
+    amount DECIMAL(10,2) NOT NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+
+    INDEX idx_reservation_payment (reservation_id),
+
+    FOREIGN KEY (reservation_id) REFERENCES reservations(id)
+);
+```
+
+### 7.5 Database Indexing Strategy
+
+Indexes are added to improve query performance and enforce uniqueness.
+
+| Index | Purpose |
+|---|---|
+| unique_event_bucket | Identifies a bucket within an event |
+| unique_user_request | Prevents duplicate reservation requests |
+| idx_expired_reservations | Helps workers find expired reservations |
+| unique_reservation_booking | Prevents multiple bookings for one reservation |
+| gateway_payment_id | Prevents duplicate payment references |
+
+### 7.6 Database Consistency
+
+The database is responsible for maintaining inventory correctness.
+
+- Inventory decrements and reservation creation happen in the same transaction.
+- Available ticket counts must never become negative.
+- A reservation can produce at most one booking.
+- Duplicate purchase requests are controlled through idempotency keys.
+- Expired reservations must release their inventory through a transactional operation.
+
+
