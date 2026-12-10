@@ -833,3 +833,150 @@ The production implementation must also:
 - Validate the sale window using trusted server or database time.
 - Return the existing reservation when a successful request is retried.
 
+
+## 9. Reservation Expiry and Inventory Recovery
+
+When a user reserves a ticket but does not complete payment within the 5-minute reservation window, the system must release that ticket back into available inventory.
+
+A background worker handles expired reservations.
+
+### 9.1 Reservation Lifecycle
+
+A reservation can have the following statuses:
+
+| Status | Description |
+|---|---|
+| PENDING | Ticket is temporarily reserved and awaiting payment. |
+| CONFIRMED | Payment was verified and the booking was confirmed. |
+| EXPIRED | Reservation expired before successful payment. |
+| CANCELLED | Reservation was cancelled and its inventory was released. |
+
+### 9.2 Expiry Processing Flow
+
+1. A background worker periodically checks for expired reservations.
+2. It selects reservations with `PENDING` status and an expired `expires_at` timestamp.
+3. It locks the selected reservation rows.
+4. It changes their status from `PENDING` to `EXPIRED`.
+5. It increments the corresponding inventory bucket.
+6. It commits the transaction.
+
+The reservation status update and inventory restoration must happen in the same database transaction.
+
+### 9.3 Finding Expired Reservations
+
+We use MySQL 8's `FOR UPDATE SKIP LOCKED` to allow multiple expiry workers to process different batches without waiting for rows already locked by another worker.
+
+```sql
+START TRANSACTION;
+
+SELECT id, bucket_id
+FROM reservations
+WHERE status = 'PENDING'
+  AND expires_at <= UTC_TIMESTAMP()
+ORDER BY expires_at
+LIMIT 500
+FOR UPDATE SKIP LOCKED;
+```
+
+The worker retrieves the selected reservation IDs and bucket IDs.
+
+For each selected reservation, it performs the following operations within the same transaction:
+
+```sql
+UPDATE reservations
+SET status = 'EXPIRED'
+WHERE id = ?
+  AND status = 'PENDING'
+  AND expires_at <= UTC_TIMESTAMP();
+```
+
+Only if exactly one row was updated should the worker restore the inventory:
+
+```sql
+UPDATE inventory_buckets
+SET available_tickets = available_tickets + 1
+WHERE id = ?;
+```
+
+After processing the batch:
+
+```sql
+COMMIT;
+```
+
+If any operation fails, the worker rolls back the transaction.
+
+### 9.4 Preventing Double Inventory Release
+
+Consider a reservation that has expired.
+
+Two background workers might attempt to process it at approximately the same time.
+
+Without proper coordination, both workers could increment the inventory, making one ticket appear available twice.
+
+We prevent this using:
+
+- Row-level locking with `FOR UPDATE SKIP LOCKED`.
+- A conditional status transition from `PENDING` to `EXPIRED`.
+- Inventory restoration only when that transition successfully updates one row.
+- A single transaction for the status change and inventory increment.
+
+Because the reservation can transition from `PENDING` to `EXPIRED` only once, its inventory can only be restored once.
+
+### 9.5 Handling Payment and Expiry Race Conditions
+
+A payment confirmation and reservation expiry can happen at nearly the same time.
+
+For example:
+
+1. A user completes payment near the end of the reservation window.
+2. The expiry worker attempts to expire the reservation.
+3. The payment webhook arrives at approximately the same time.
+
+To handle this safely, both operations must lock the reservation row and check its current status.
+
+**Payment confirmation:**
+
+- Verify the payment with the payment gateway.
+- Lock the reservation row.
+- Confirm that its status is still `PENDING`.
+- Confirm that its expiry time has not passed.
+- Change its status to `CONFIRMED`.
+- Create the booking in the same transaction.
+
+**Reservation expiry:**
+
+- Lock the reservation row.
+- Confirm that its status is still `PENDING`.
+- Confirm that its expiry time has passed.
+- Change its status to `EXPIRED`.
+- Restore inventory in the same transaction.
+
+Only one operation can successfully transition the reservation from `PENDING`.
+
+If the payment succeeds after the reservation has expired, the system must not blindly confirm the booking. It should initiate a refund or void the payment, depending on the payment gateway's capabilities.
+
+### 9.6 Worker Reliability and Scalability
+
+The expiry worker should:
+
+- Process reservations in small batches, such as 500 records.
+- Use the existing `(status, expires_at)` index.
+- Support multiple worker instances.
+- Use `FOR UPDATE SKIP LOCKED` to avoid processing the same locked rows.
+- Retry transient database failures safely.
+- Log failed processing attempts for monitoring.
+
+The worker can run periodically, for example every second.
+
+Inventory might not become available at the exact expiry timestamp because the worker processes expired reservations asynchronously. This can cause a short delay in releasing tickets, but it must never cause overselling.
+
+### 9.7 Important Design Guarantees
+
+- Expired reservations release inventory exactly once.
+- Inventory restoration and reservation status changes are atomic.
+- Multiple workers can process expiry batches safely.
+- Payment confirmation and expiry cannot both successfully transition the same reservation.
+- Late successful payments are handled through compensation, such as refunds.
+- The system maintains inventory consistency even when workers retry or restart.
+
