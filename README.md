@@ -244,3 +244,120 @@ Redis and Kafka improve performance and support asynchronous processing, but nei
 Inventory reservation and booking confirmation must be protected by database consistency rules and transactional operations.
 
 
+---
+
+## 5. Inventory Management and Concurrency Control
+
+### 5.1 Problem with a Single Inventory Row
+
+A simple implementation stores the available ticket count in one database row:
+
+| event_id | available_tickets |
+|---|---:|
+| 101 | 10000 |
+
+Every purchase request attempts to update this same row.
+
+Although an atomic conditional update prevents overselling, a large number of concurrent requests competing for the same row can cause database contention.
+
+MySQL must serialize conflicting updates to the same row, potentially reducing throughput during the flash sale.
+
+### 5.2 Inventory Bucketing Strategy
+
+To reduce contention, inventory is divided into multiple independent buckets.
+
+For example:
+
+- Total inventory: 10,000 tickets.
+- Number of buckets: 100.
+- Initial capacity per bucket: 100 tickets.
+
+Each bucket maintains its own available ticket count.
+
+Instead of directing every purchase request to one inventory row, the backend distributes reservation attempts across multiple buckets.
+
+### 5.3 Inventory Bucket Schema
+
+```sql
+CREATE TABLE inventory_buckets (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    event_id BIGINT NOT NULL,
+    available_tickets INT NOT NULL,
+    UNIQUE KEY unique_event_bucket (event_id, id)
+);
+```
+
+For an event with 10,000 tickets, 100 inventory buckets are created, each initially containing 100 tickets.
+
+### 5.4 Atomic Inventory Reservation
+
+The backend attempts to reserve a ticket using an atomic conditional update:
+
+```sql
+UPDATE inventory_buckets
+SET available_tickets = available_tickets - 1
+WHERE id = 15
+AND event_id = 101
+AND available_tickets >= 1;
+```
+
+The affected row count determines the result:
+
+- One row affected: Inventory successfully reserved.
+- Zero rows affected: The selected bucket has no available tickets.
+
+If the selected bucket is empty, the backend can try another bucket. If all buckets are empty, the request is rejected as sold out.
+
+### 5.5 Transactional Reservation
+
+The inventory decrement and reservation creation must happen in the same MySQL transaction.
+
+This ensures that if reservation creation fails, the inventory decrement is rolled back.
+
+Conceptual transaction:
+
+```sql
+BEGIN;
+
+UPDATE inventory_buckets
+SET available_tickets = available_tickets - 1
+WHERE id = 15
+AND event_id = 101
+AND available_tickets >= 1;
+
+-- Check that exactly one row was affected.
+
+INSERT INTO reservations (
+    user_id,
+    event_id,
+    bucket_id,
+    status,
+    expires_at
+)
+VALUES (
+    5001,
+    101,
+    15,
+    'PENDING',
+    DATE_ADD(NOW(), INTERVAL 5 MINUTE)
+);
+
+COMMIT;
+```
+
+If the update affects zero rows, the transaction must not create a reservation.
+
+### 5.6 Overselling Prevention
+
+Each inventory bucket independently enforces the condition that available tickets cannot be decremented below zero.
+
+With 100 buckets containing 100 tickets each:
+
+Total inventory = 100 × 100 = 10,000 tickets.
+
+The combined available inventory across all buckets can never be reserved beyond the initial event capacity, provided all reservation and release operations follow the same transactional rules.
+
+This approach reduces contention compared with updating one inventory row for every purchase request.
+
+
+
