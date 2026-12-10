@@ -1463,4 +1463,210 @@ Kafka allows these consumers to process events asynchronously without slowing do
 **Key principle:** MySQL remains the source of truth for bookings. Kafka distributes events, while the transactional outbox ensures that committed booking changes have corresponding events waiting to be published.
 
 
+## 12. Redis Caching, Rate Limiting, and Flash-Sale Traffic Protection
+
+The flash-sale system must handle approximately 50,000 concurrent purchase attempts while making 10,000 tickets available within a short sale window.
+
+Sending every incoming request directly to MySQL can create unnecessary database load and increase contention.
+
+Redis is introduced to reduce repeated database reads, enforce rate limits, and support temporary coordination.
+
+MySQL remains the authoritative source of truth for inventory and bookings.
+
+### 12.1 Redis Responsibilities
+
+Redis is used for:
+
+- Caching event information.
+- Caching relatively static event details.
+- API rate limiting.
+- Preventing excessive requests from individual users.
+- Storing temporary sale coordination data.
+- Managing short-lived admission or queue tokens, if required.
+
+Redis is not the final authority for ticket availability. Every successful reservation must still be validated and committed through MySQL.
+
+### 12.2 Event Information Caching
+
+Event information such as event name, venue, sale start time, and ticket price can be cached in Redis.
+
+Example Redis key:
+
+```text
+event:101
+```
+
+Example cached value:
+
+```json
+{
+  "id": 101,
+  "name": "Live Concert",
+  "totalTickets": 10000,
+  "status": "ACTIVE"
+}
+```
+
+When a user requests event details:
+
+1. Backend checks Redis.
+2. If the data exists, it returns the cached result.
+3. If the data is missing, backend fetches it from MySQL.
+4. Backend stores the result in Redis with an appropriate TTL.
+5. Backend returns the event information.
+
+This reduces repeated database reads during high traffic.
+
+Example Node.js logic:
+
+```js
+async function getEvent(eventId) {
+  const cacheKey = `event:${eventId}`;
+
+  const cachedEvent = await redis.get(cacheKey);
+
+  if (cachedEvent) {
+    return JSON.parse(cachedEvent);
+  }
+
+  const event = await eventRepository.findById(eventId);
+
+  if (!event) {
+    return null;
+  }
+
+  await redis.set(
+    cacheKey,
+    JSON.stringify(event),
+    "EX",
+    60
+  );
+
+  return event;
+}
+```
+
+The TTL should be selected based on how frequently event information changes. Important changes, such as sale status, should also trigger cache invalidation or refresh.
+
+### 12.3 Rate Limiting
+
+During a flash sale, some clients may repeatedly send requests because of impatient users, automated scripts, or malicious traffic.
+
+Rate limiting helps protect the application.
+
+Example policies:
+
+| API | Example limit |
+|---|---|
+| Event details | 60 requests per minute per user |
+| Reservation API | 3 attempts per second per user |
+| Payment order API | 5 attempts per minute per reservation |
+
+These are initial policy examples, not fixed production limits. They should be tuned through load testing and user-experience requirements.
+
+Rate limits should primarily use authenticated user IDs rather than only IP addresses, because multiple legitimate users may share an IP.
+
+For unauthenticated traffic, IP-based limits can provide an additional layer of protection.
+
+### 12.4 Redis-Based Rate Limiting
+
+A Redis counter with an expiry can implement a simple fixed-window rate limiter.
+
+Example:
+
+```js
+async function isRateLimited(userId) {
+  const key = `rate:reservation:${userId}`;
+
+  const count = await redis.incr(key);
+
+  if (count === 1) {
+    await redis.expire(key, 1);
+  }
+
+  return count > 3;
+}
+```
+
+If the user exceeds the configured limit, the API responds with:
+
+```http
+HTTP/1.1 429 Too Many Requests
+```
+
+This example uses a fixed one-second window. A production implementation should use an atomic Redis script or a well-tested rate-limiting library so counter creation and expiry cannot become inconsistent.
+
+For smoother traffic control, a token-bucket or sliding-window algorithm can also be used.
+
+### 12.5 Flash-Sale Traffic Protection
+
+Rate limiting alone does not guarantee that the system can handle 50,000 concurrent users.
+
+We also introduce the following protections:
+
+**1. Load Balancer**
+
+Distributes incoming requests across multiple Node.js API instances.
+
+**2. Admission Control**
+
+An optional virtual waiting room can control how many users are admitted to the reservation API at a time.
+
+**3. Rate Limiting**
+
+Prevents individual users from repeatedly consuming application resources.
+
+**4. Bounded Database Retries**
+
+If an inventory bucket is empty, the application tries another bucket only a limited number of times.
+
+**5. Database Connection Pooling**
+
+Each API instance uses a controlled connection pool to avoid creating excessive database connections.
+
+**6. Request Timeouts**
+
+Requests that exceed reasonable processing limits are terminated or handled with a retryable response.
+
+### 12.6 Optional Waiting Room
+
+If incoming traffic exceeds the system's safe processing capacity, a waiting room can temporarily control admission.
+
+Possible flow:
+
+1. User enters the flash-sale page.
+2. User receives a queue or admission token.
+3. The system controls how many users can enter the reservation flow.
+4. Admitted users receive permission to attempt a reservation.
+5. Backend validates the token before processing the reservation.
+
+Queue admission must not guarantee ticket availability. Users still compete for inventory through the atomic MySQL reservation transaction.
+
+The queue is a traffic-management mechanism, not an inventory allocation mechanism.
+
+### 12.7 Redis Failure Handling
+
+Redis should not become a single point of failure.
+
+If Redis becomes unavailable:
+
+- Event-detail cache misses can fall back to MySQL, subject to database protection.
+- Rate limiting can fall back to a conservative application-level or gateway-level policy.
+- Temporary coordination features can pause or degrade safely.
+- Reservation correctness remains protected by MySQL transactions.
+
+If the database is already under heavy load, the system should not send unlimited cache-miss traffic directly to MySQL. It should apply admission control and return a temporary retryable response when necessary.
+
+### 12.8 Important Design Guarantees
+
+- Frequently accessed event data is served from Redis when available.
+- Excessive reservation attempts are rate-limited.
+- The application can distribute traffic across multiple API instances.
+- Optional waiting-room admission protects database capacity.
+- Inventory correctness does not depend on Redis.
+- Redis failure does not permit overselling.
+- Database retries and connection usage are bounded.
+
+**Key principle:** Redis protects the system from unnecessary work, while MySQL guarantees inventory correctness.
+
 
