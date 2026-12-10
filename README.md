@@ -980,3 +980,238 @@ Inventory might not become available at the exact expiry timestamp because the w
 - Late successful payments are handled through compensation, such as refunds.
 - The system maintains inventory consistency even when workers retry or restart.
 
+
+## 10. Payment Processing and Booking Confirmation
+
+After a successful reservation, the user must complete payment within the reservation's 5-minute validity period.
+
+A reservation is not considered a confirmed booking until the backend verifies successful payment.
+
+Razorpay is used as an example payment gateway.
+
+### 10.1 Payment Processing Flow
+
+1. User successfully reserves a ticket.
+2. Backend creates a payment order associated with the reservation.
+3. Backend returns the payment order details to the frontend.
+4. Frontend opens the Razorpay checkout.
+5. User completes the payment.
+6. Razorpay sends a webhook notification to the backend.
+7. Backend verifies the webhook signature and payment details.
+8. Backend checks the reservation status and expiry time.
+9. If the reservation is still valid, the backend confirms the reservation and creates the booking in a MySQL transaction.
+10. The system publishes a booking-confirmed event for asynchronous processing.
+
+### 10.2 Payment Order Creation
+
+The backend creates a payment order using the payment gateway's API.
+
+The order should contain:
+
+- Reservation ID as a reference.
+- Expected payment amount.
+- Currency.
+- A unique gateway order ID.
+
+The gateway order ID is stored in the `payments` table.
+
+Example payment record:
+
+```sql
+INSERT INTO payments (
+    reservation_id,
+    gateway_order_id,
+    amount,
+    status
+)
+VALUES (
+    501,
+    'order_gateway_123',
+    2500.00,
+    'PENDING'
+);
+```
+
+The payment order should be created outside the MySQL transaction used for inventory reservation. Network calls to external payment gateways should not be made while holding database locks.
+
+If order creation fails, the reservation remains subject to its expiry time. The user can retry payment order creation while the reservation is valid.
+
+### 10.3 Payment Webhook Verification
+
+The payment gateway sends a webhook to an endpoint such as:
+
+```http
+POST /api/payments/webhook
+```
+
+The backend must:
+
+1. Read the raw request body.
+2. Verify the webhook signature using the gateway's webhook secret.
+3. Validate the event type.
+4. Identify the payment and associated order.
+5. Verify the amount, currency, and reservation association.
+6. Process the event idempotently.
+
+The backend must never rely only on frontend payment-success data.
+
+Duplicate webhook deliveries are possible. Therefore, the same successful payment event must not create multiple bookings or update inventory more than once.
+
+### 10.4 Confirming a Booking
+
+After successful payment verification, the backend starts a MySQL transaction.
+
+It locks the reservation row and checks whether:
+
+- The reservation exists.
+- Its status is `PENDING`.
+- Its expiry time has not passed.
+- The payment belongs to the expected reservation.
+- The payment amount and currency match the expected values.
+
+If all checks pass, the backend:
+
+1. Updates the payment status to `SUCCESS`.
+2. Changes the reservation status to `CONFIRMED`.
+3. Creates a booking associated with the reservation.
+4. Writes a booking-confirmed event to the transactional outbox.
+5. Commits the transaction.
+
+Example:
+
+```sql
+START TRANSACTION;
+
+SELECT id, status, expires_at
+FROM reservations
+WHERE id = 501
+FOR UPDATE;
+
+-- Application verifies that:
+-- status = 'PENDING'
+-- expires_at > UTC_TIMESTAMP()
+-- payment details are valid.
+
+UPDATE payments
+SET status = 'SUCCESS'
+WHERE id = 1001
+  AND reservation_id = 501;
+
+UPDATE reservations
+SET status = 'CONFIRMED'
+WHERE id = 501
+  AND status = 'PENDING'
+  AND expires_at > UTC_TIMESTAMP();
+
+-- Application must verify that exactly one
+-- reservation row was updated.
+
+INSERT INTO bookings (
+    reservation_id,
+    user_id,
+    event_id,
+    status
+)
+VALUES (
+    501,
+    5001,
+    101,
+    'CONFIRMED'
+);
+
+-- Insert a booking-confirmed event into
+-- the transactional outbox here.
+
+COMMIT;
+```
+
+The application must roll back if any required operation fails.
+
+The unique constraint on `bookings.reservation_id` ensures that one reservation cannot create multiple bookings.
+
+### 10.5 Handling Expired Reservations with Successful Payments
+
+A payment may succeed at the gateway after the reservation has expired.
+
+For example:
+
+- The user starts payment before the reservation expires.
+- The gateway processes the payment slowly.
+- The payment succeeds after the reservation has expired.
+- The expiry worker has already released the ticket.
+
+In this situation, the backend must not confirm the expired reservation because its ticket may already have been reserved by another user.
+
+Instead, the system should:
+
+1. Record the successful gateway payment.
+2. Keep the reservation expired.
+3. Initiate a refund or void the payment, depending on gateway capabilities.
+4. Record the refund status for reconciliation.
+5. Notify the user about the payment outcome.
+
+This prevents the system from selling the same ticket twice.
+
+### 10.6 Handling Duplicate Webhooks
+
+Payment gateways may retry webhook delivery if they do not receive a successful response.
+
+To handle duplicate events safely:
+
+- Store the gateway event ID or another unique event identifier.
+- Add a unique database constraint for that identifier.
+- Process each event only once.
+- Make payment status transitions conditional.
+- Use the unique booking constraint to prevent duplicate bookings.
+
+Example schema change:
+
+```sql
+ALTER TABLE payments
+ADD COLUMN gateway_order_id VARCHAR(150),
+ADD UNIQUE KEY unique_gateway_order_id (gateway_order_id);
+```
+
+For webhook deduplication, maintain a separate event table:
+
+```sql
+CREATE TABLE payment_webhook_events (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    gateway_event_id VARCHAR(150) NOT NULL,
+    event_type VARCHAR(100) NOT NULL,
+    processed_at DATETIME DEFAULT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY unique_gateway_event (gateway_event_id)
+);
+```
+
+The webhook event record and the corresponding database state changes should be committed transactionally. If processing fails, the transaction should roll back so the event can be retried.
+
+### 10.7 Asynchronous Booking Notifications
+
+After booking confirmation, other operations can happen asynchronously:
+
+- Send booking confirmation email.
+- Send SMS or push notification.
+- Generate ticket details.
+- Update analytics.
+- Publish booking activity events.
+
+These operations should not delay the critical booking transaction.
+
+The transactional outbox pattern is used to reliably publish booking events to Kafka after the database transaction commits.
+
+### 10.8 Important Design Guarantees
+
+- A reservation becomes a booking only after payment verification.
+- Frontend responses are not trusted as proof of payment.
+- Duplicate payment webhooks do not create duplicate bookings.
+- One reservation can produce at most one booking.
+- Expired reservations cannot be confirmed blindly.
+- Late successful payments are handled through refunds or other compensation.
+- Payment and booking state changes are committed transactionally.
+- Notifications and other non-critical operations run asynchronously.
+
+
+
+
