@@ -7,6 +7,28 @@ A system design for handling flash-sale ticket purchases under extremely high tr
 
 ---
 
+
+## Table of Contents
+
+1. [Problem Statement](#1-problem-statement)
+2. [Functional and Non-Functional Requirements](#2-functional-and-non-functional-requirements)
+3. [Assumptions and Constraints](#3-assumptions-and-constraints)
+4. [High-Level Architecture](#4-high-level-architecture)
+5. [Inventory Management and Concurrency Control](#5-inventory-management-and-concurrency-control)
+6. [Idempotency and Duplicate Request Prevention](#6-idempotency-and-duplicate-request-prevention)
+7. [Database Design](#7-database-design)
+8. [Reservation API and Purchase Flow](#8-reservation-api-and-purchase-flow)
+9. [Reservation Expiry and Inventory Recovery](#9-reservation-expiry-and-inventory-recovery)
+10. [Payment Processing and Booking Confirmation](#10-payment-processing-and-booking-confirmation)
+11. [Transactional Outbox Pattern and Kafka Integration](#11-transactional-outbox-pattern-and-kafka-integration)
+12. [Redis Caching, Rate Limiting, and Flash-Sale Traffic Protection](#12-redis-caching-rate-limiting-and-flash-sale-traffic-protection)
+13. [Handling 50,000 Concurrent Requests and Database Scalability](#13-handling-50000-concurrent-requests-and-database-scalability)
+14. [Failure Scenarios, Fault Tolerance, and Recovery](#14-failure-scenarios-fault-tolerance-and-recovery)
+15. [Monitoring, Logging, Metrics, and Alerting](#15-monitoring-logging-metrics-and-alerting)
+16. [Final System Architecture](#16-final-system-architecture)
+
+---
+
 ## 1. Problem Statement
 
 Design a flash-sale inventory system capable of selling **10,000 concert tickets within 3 seconds** while handling a large number of concurrent purchase requests.
