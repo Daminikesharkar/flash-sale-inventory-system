@@ -702,3 +702,134 @@ The database is responsible for maintaining inventory correctness.
 - Expired reservations must release their inventory through a transactional operation.
 
 
+---
+
+## 8. Reservation API and Purchase Flow
+
+### 8.1 Reservation Endpoint
+
+When a user clicks the Buy Ticket button, the frontend sends a reservation request.
+
+**Endpoint:**
+
+```http
+POST /api/events/:eventId/reservations
+```
+
+**Headers:**
+
+```http
+Authorization: Bearer <access_token>
+Idempotency-Key: abc-123-xyz
+Content-Type: application/json
+```
+
+**Request Body:**
+
+```json
+{
+    "quantity": 1
+}
+```
+
+The initial design supports one ticket per purchase request.
+
+### 8.2 Reservation Processing Flow
+
+The backend follows these steps:
+
+1. Authenticate the user using JWT.
+2. Validate the event, sale window and requested quantity.
+3. Check the idempotency key to identify duplicate requests.
+4. Select an inventory bucket.
+5. Start a MySQL database transaction.
+6. Atomically decrement the available ticket count.
+7. Create a reservation with a five-minute expiry time.
+8. Commit the transaction.
+9. Return the reservation ID and expiry time to the frontend.
+
+### 8.3 Atomic Inventory Reservation
+
+Inventory decrement and reservation creation must happen within the same database transaction.
+
+Example:
+
+```sql
+START TRANSACTION;
+
+UPDATE inventory_buckets
+SET available_tickets = available_tickets - 1
+WHERE id = 15
+AND available_tickets >= 1;
+
+-- Check affected rows.
+-- If zero rows were affected, rollback and try another bucket.
+
+INSERT INTO reservations (
+    user_id,
+    event_id,
+    bucket_id,
+    idempotency_key,
+    status,
+    expires_at
+)
+VALUES (
+    5001,
+    101,
+    15,
+    'abc-123-xyz',
+    'PENDING',
+    DATE_ADD(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)
+);
+
+COMMIT;
+```
+
+If the inventory update fails or no tickets are available in the selected bucket, the transaction must not create a reservation.
+
+If reservation creation fails, the transaction rolls back the inventory decrement.
+
+### 8.4 Successful Reservation Response
+
+```json
+{
+    "success": true,
+    "message": "Ticket reserved successfully",
+    "reservation": {
+        "id": 501,
+        "eventId": 101,
+        "status": "PENDING",
+        "expiresAt": "2026-12-10T10:35:00Z"
+    }
+}
+```
+
+### 8.5 Sold-Out Response
+
+If all inventory buckets are exhausted, the backend returns:
+
+```json
+{
+    "success": false,
+    "message": "Sorry, tickets are sold out"
+}
+```
+
+### 8.6 Transaction Guarantees
+
+- Inventory decrement and reservation creation are atomic.
+- Failed reservation creation does not permanently consume inventory.
+- Conditional updates prevent negative inventory.
+- Idempotency keys prevent duplicate reservations.
+- A reservation is returned only after the transaction commits successfully.
+
+### 8.7 Production Considerations
+
+The production implementation must also:
+
+- Distribute reservation attempts across inventory buckets.
+- Use a bounded number of bucket attempts instead of retrying indefinitely.
+- Handle duplicate idempotency keys using database uniqueness constraints.
+- Validate the sale window using trusted server or database time.
+- Return the existing reservation when a successful request is retried.
+
