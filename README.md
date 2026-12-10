@@ -47,3 +47,62 @@ The system must ensure that no more than 10,000 tickets are successfully allocat
 ### 1.3 Design Goal
 
 Build a scalable and reliable architecture that supports high-concurrency ticket reservations, maintains strong inventory consistency, and provides a smooth purchase experience.
+
+
+---
+
+## 2. Functional and Non-Functional Requirements
+
+### 2.1 Functional Requirements
+
+The system should support the following operations:
+
+| Requirement | Description |
+|---|---|
+| View Event | Users can view event details and ticket availability. |
+| Join Flash Sale | Users can access the sale when it opens. |
+| Reserve Ticket | Users can temporarily reserve an available ticket. |
+| Prevent Duplicate Booking | A user cannot reserve more tickets than allowed. |
+| Process Payment | Users can pay for their reserved tickets. |
+| Confirm Booking | Successful payment converts a reservation into a confirmed booking. |
+| Release Inventory | Expired or failed reservations return tickets to available inventory. |
+| View Booking | Users can check their booking status. |
+
+### 2.2 Reservation and Booking Lifecycle
+
+A reservation temporarily holds a ticket for a user while they complete payment.
+
+For example:
+
+1. A user requests a ticket.
+2. The system reserves one available ticket.
+3. The user receives a limited time window (e.g., 5 minutes) to complete payment.
+4. If payment succeeds, the reservation becomes a confirmed booking.
+5. If payment fails or the reservation expires, the ticket is released back into available inventory.
+
+This prevents abandoned reservations from permanently consuming inventory.
+
+### 2.3 Non-Functional Requirements
+
+| Requirement | Design Target |
+|---|---|
+| Inventory Consistency | Zero overselling |
+| Sale Capacity | Allocate up to 10,000 tickets during the 3-second sale window |
+| Concurrent Traffic | Handle 50,000 simultaneous purchase attempts as an initial design assumption |
+| API Latency | Target p95 reservation response below 200 ms under expected load |
+| Availability | Continue serving requests during individual application-instance failures |
+| Scalability | Support horizontal scaling of API servers |
+| Fault Tolerance | Handle payment failures, retries and temporary service interruptions |
+| Security | Prevent unauthorized purchases and duplicate payment processing |
+
+These performance values are proposed engineering targets and will be validated through load testing.
+
+### 2.4 Critical System Guarantees
+
+The system must provide the following guarantees:
+
+1. **No Overselling:** Available inventory must never become negative, and no more tickets than the event capacity can be reserved.
+2. **No Duplicate Reservations:** Retrying the same purchase request must not create multiple reservations.
+3. **Reliable Payment Processing:** Duplicate payment callbacks or retries must not create duplicate bookings or payment records.
+4. **Inventory Recovery:** Expired or failed reservations must eventually release their inventory.
+
