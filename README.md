@@ -143,3 +143,104 @@ If the reservation expires without successful payment, the inventory is released
 
 Late payment responses must be handled carefully to prevent confirming expired reservations or creating duplicate bookings.
 
+
+---
+
+## 4. High-Level Architecture
+
+### 4.1 Technology Stack
+
+| Component | Technology | Responsibility |
+|---|---|---|
+| Load Balancer | Nginx / Cloud Load Balancer | Distribute incoming traffic across API instances |
+| Backend | Node.js + Express | Handle APIs, authentication and business logic |
+| Cache and Coordination | Redis | Caching, rate limiting and temporary coordination |
+| Primary Database | MySQL | Store inventory, reservations, bookings and payments |
+| Message Broker | Kafka | Process asynchronous events |
+| Payment Gateway | Razorpay | Process ticket payments |
+| Background Workers | Node.js | Process expired reservations and asynchronous events |
+
+### 4.2 Architecture Diagram
+
+```mermaid
+flowchart TD
+    U[Users] --> LB[Load Balancer]
+    LB --> API1[Node.js API Instance 1]
+    LB --> API2[Node.js API Instance 2]
+    LB --> APIN[Node.js API Instance N]
+
+    API1 --> R[Redis]
+    API2 --> R
+    APIN --> R
+
+    API1 --> DB[(MySQL)]
+    API2 --> DB
+    APIN --> DB
+
+    DB --> OB[Transactional Outbox]
+    OB --> K[Kafka]
+
+    API1 --> PG[Payment Gateway]
+    API2 --> PG
+    APIN --> PG
+
+    K --> W[Background Workers]
+    W --> DB
+    W --> R
+```
+
+### 4.3 Purchase Request Flow
+
+1. User clicks the Buy Ticket button.
+2. Load balancer forwards the request to a Node.js API instance.
+3. Backend authenticates the user and checks the idempotency key.
+4. Backend attempts to reserve inventory using a database transaction.
+5. MySQL atomically decreases available inventory and creates a reservation.
+6. Backend returns a reservation ID and expiry time.
+7. Frontend initiates payment through Razorpay.
+8. Razorpay sends the payment result to the backend.
+9. Backend verifies the payment and confirms the booking.
+10. Background workers process notifications and expired reservations.
+
+### 4.4 Responsibilities of Each Component
+
+**Node.js + Express**
+- Handle incoming API requests.
+- Authenticate users and validate requests.
+- Coordinate inventory reservations.
+- Handle payment verification and booking confirmation.
+
+**Redis**
+- Cache frequently accessed event information.
+- Implement rate limiting.
+- Support temporary coordination where appropriate.
+
+**MySQL**
+- Maintain authoritative ticket inventory.
+- Store reservations and their expiration times.
+- Store confirmed bookings and payment records.
+- Guarantee inventory consistency through database transactions.
+
+**Kafka**
+- Handle asynchronous events.
+- Decouple background processing from purchase requests.
+- Support notification and activity processing.
+
+**Razorpay**
+- Process external payments.
+- Provide payment status and confirmation information.
+
+**Background Workers**
+- Identify and process expired reservations.
+- Release inventory from eligible expired reservations.
+- Process asynchronous events and notifications.
+
+### 4.5 Important Architectural Principle
+
+MySQL is the authoritative source of truth for inventory and bookings.
+
+Redis and Kafka improve performance and support asynchronous processing, but neither should independently determine whether a ticket has been successfully sold.
+
+Inventory reservation and booking confirmation must be protected by database consistency rules and transactional operations.
+
+
