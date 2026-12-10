@@ -2110,3 +2110,286 @@ The system should prioritize:
 **Key principle:** Every critical operation must be recoverable, idempotent, and safe to retry.
 
 
+## 15. Monitoring, Logging, Metrics, and Alerting
+
+Monitoring and observability help identify performance bottlenecks, detect failures, and maintain system reliability during high-traffic flash sales.
+
+The system should track API performance, database health, inventory consistency, payment processing, and background worker activity.
+
+### 15.1 Monitoring Architecture
+
+Example monitoring stack:
+
+- Prometheus: Collects application and infrastructure metrics.
+- Grafana: Visualizes metrics through dashboards.
+- Centralized logging: Collects and searches application logs.
+- Alerting system: Sends notifications when important thresholds are exceeded.
+
+Example architecture:
+
+```text
+       Node.js API Instances
+                 |
+                 v
+         Metrics Endpoint
+                 |
+                 v
+             Prometheus
+                 |
+                 v
+              Grafana
+                 |
+                 v
+              Alerts
+
+
+       Application Logs
+                 |
+                 v
+        Centralized Logging
+```
+
+### 15.2 API Metrics
+
+Track the following API metrics:
+
+| Metric | Description |
+|---|---|
+| Request count | Total incoming API requests. |
+| Requests per second | Incoming request rate. |
+| Response time | API processing latency. |
+| p50 latency | Median response time. |
+| p95 latency | Response time below which 95% of requests complete. |
+| p99 latency | Response time below which 99% of requests complete. |
+| Error rate | Percentage of failed requests. |
+| HTTP 429 count | Rate-limited requests. |
+| HTTP 503 count | Temporarily unavailable responses. |
+
+These metrics help identify API bottlenecks and overload conditions.
+
+### 15.3 Inventory Metrics
+
+Inventory consistency is the most important business metric.
+
+Track:
+
+- Total ticket capacity.
+- Available tickets.
+- Successful reservations.
+- Expired reservations.
+- Cancelled reservations.
+- Confirmed bookings.
+- Empty inventory buckets.
+- Failed reservation attempts.
+- Inventory update errors.
+
+Important consistency checks:
+
+```text
+Total inventory =
+Available inventory +
+Active reserved inventory +
+Confirmed inventory
+```
+
+This equation assumes each ticket belongs to exactly one of these states and that cancelled or expired reservations have already returned their tickets to available inventory.
+
+The system should continuously validate that inventory counts remain within their configured limits.
+
+Any negative inventory value or unexplained inventory mismatch should trigger an alert.
+
+### 15.4 Database Metrics
+
+Monitor MySQL for:
+
+- Active connections.
+- Connection-pool utilization.
+- Query execution time.
+- Transaction latency.
+- Row lock waits.
+- Deadlocks.
+- Slow queries.
+- CPU and memory utilization.
+- Replication lag, if replicas are used.
+- Database availability.
+
+These metrics help identify whether inventory contention or database capacity is limiting throughput.
+
+### 15.5 Redis Metrics
+
+Monitor:
+
+- Redis availability.
+- Command latency.
+- Memory usage.
+- Cache hit ratio.
+- Cache miss ratio.
+- Connected clients.
+- Evictions.
+- Rate-limit rejections.
+- Connection errors.
+
+Redis performance should be monitored independently because cache failures can increase database traffic.
+
+### 15.6 Kafka and Worker Metrics
+
+Monitor Kafka:
+
+- Message production rate.
+- Message consumption rate.
+- Consumer lag.
+- Broker availability.
+- Failed message delivery.
+- Retry counts.
+
+Monitor background workers:
+
+- Pending outbox event count.
+- Age of the oldest unpublished event.
+- Expired reservations waiting for processing.
+- Expiry worker processing rate.
+- Worker failures.
+- Payment webhook processing failures.
+- Notification delivery failures.
+
+A growing backlog can indicate that consumers or publishers cannot keep up with incoming events.
+
+### 15.7 Payment Metrics
+
+Payment processing should have separate monitoring.
+
+Track:
+
+- Payment order creation attempts.
+- Successful payments.
+- Failed payments.
+- Pending payments.
+- Webhook delivery failures.
+- Duplicate webhook events.
+- Late successful payments.
+- Refund attempts and failures.
+- Time between payment success and booking confirmation.
+
+Payment and booking mismatches should trigger alerts and reconciliation.
+
+### 15.8 Alerting Strategy
+
+Example alerts:
+
+| Condition | Alert |
+|---|---|
+| MySQL unavailable | Critical |
+| Inventory becomes negative | Critical |
+| Booking and inventory mismatch | Critical |
+| API error rate increases significantly | Warning/Critical |
+| Reservation p95 latency exceeds target | Warning |
+| Database connection pool near capacity | Warning |
+| Kafka consumer lag increases continuously | Warning |
+| Oldest outbox event exceeds threshold | Warning |
+| Expired reservation backlog grows | Warning |
+| Payment webhook failures increase | Warning |
+
+Thresholds should be selected based on load-test results and operational requirements.
+
+### 15.9 Distributed Request Tracing
+
+A single user request may pass through multiple components:
+
+```text
+User Request
+     |
+     v
+Load Balancer
+     |
+     v
+Node.js API
+     |
+     v
+Redis / MySQL
+     |
+     v
+Payment Gateway
+     |
+     v
+Kafka
+     |
+     v
+Background Worker
+```
+
+Use a correlation ID or distributed trace ID to connect related operations.
+
+This makes it easier to investigate slow requests and failures across services.
+
+For example, a reservation ID can help trace:
+
+- Reservation API request.
+- Inventory transaction.
+- Payment order creation.
+- Payment webhook.
+- Booking confirmation.
+- Kafka event publication.
+- Notification processing.
+
+Use OpenTelemetry as an example framework for distributed tracing.
+
+### 15.10 Logging Strategy
+
+Application logs should capture important business and technical events.
+
+Example:
+
+```json
+{
+  "level": "info",
+  "event": "RESERVATION_CREATED",
+  "reservationId": 501,
+  "eventId": 101,
+  "userId": 5001,
+  "correlationId": "req-abc-123",
+  "timestamp": "2026-12-10T10:30:00Z"
+}
+```
+
+Logs should help investigate failures without exposing sensitive information.
+
+Never log:
+
+- Passwords.
+- Authentication tokens.
+- Payment credentials.
+- Full payment card information.
+- Webhook secrets.
+- Sensitive personal information.
+
+### 15.11 Flash-Sale Dashboard
+
+During the sale, the operations team should have a dashboard showing:
+
+- Incoming requests per second.
+- Successful reservations per second.
+- Remaining ticket inventory.
+- Reservation failure rate.
+- API p95 and p99 latency.
+- MySQL transaction latency.
+- Database connection utilization.
+- Redis latency.
+- Kafka consumer lag.
+- Pending outbox events.
+- Payment success and failure rates.
+
+This provides a real-time view of system health.
+
+### 15.12 Important Design Guarantees
+
+- API performance can be monitored during peak traffic.
+- Database contention can be detected.
+- Inventory inconsistencies trigger critical alerts.
+- Payment processing failures can be investigated.
+- Kafka and worker backlogs are visible.
+- Distributed tracing helps identify slow components.
+- Logs support troubleshooting without exposing sensitive data.
+
+**Key principle:** Observability allows us to detect problems early, understand their root causes, and recover before they affect a large number of users.
+
+
