@@ -2393,3 +2393,92 @@ This provides a real-time view of system health.
 **Key principle:** Observability allows us to detect problems early, understand their root causes, and recover before they affect a large number of users.
 
 
+## 16. Final System Architecture
+
+The following diagram represents the complete flash-sale inventory system and the interactions between its major components.
+
+### 16.1 Complete Architecture Diagram
+
+```mermaid
+flowchart TD
+    U[Users] --> LB[Load Balancer]
+    LB --> API[Node.js / Express API Instances]
+
+    API --> AUTH[Authentication and Authorization]
+    AUTH --> RL[Rate Limiting]
+    RL --> REDIS[(Redis Cache)]
+
+    API --> RES[Reservation Service]
+    RES --> INV[Inventory Bucket Selection]
+    INV --> DB[(MySQL Primary)]
+
+    DB --> RSV[Reservations]
+    DB --> BK[Bookings]
+    DB --> PAY[Payments]
+    DB --> OUT[Transactional Outbox]
+    DB --> IB[Inventory Buckets]
+
+    API --> PG[Payment Gateway]
+
+    PG --> WH[Payment Webhook]
+    WH --> API
+
+    OUT --> PUB[Outbox Publisher]
+    PUB --> K[Kafka]
+
+    K --> NC[Notification Consumer]
+    K --> TC[Ticket Generation Consumer]
+    K --> AC[Analytics Consumer]
+
+    WORKER[Reservation Expiry Worker] --> DB
+
+    API --> MON[Monitoring and Logging]
+    WORKER --> MON
+    PUB --> MON
+    K --> MON
+    DB --> MON
+    REDIS --> MON
+
+    MON --> G[Prometheus and Grafana]
+```
+
+### 16.2 Complete Purchase Flow
+
+1. User accesses the event through the frontend.
+2. Load balancer distributes the request to a Node.js API instance.
+3. Backend authenticates the user and applies rate limiting.
+4. Event information is retrieved from Redis when available.
+5. User submits a reservation request with an idempotency key.
+6. Reservation service selects an inventory bucket.
+7. MySQL atomically decrements inventory and creates a reservation in one transaction.
+8. Backend creates a payment order through the payment gateway.
+9. User completes payment.
+10. Payment gateway sends a webhook to the backend.
+11. Backend verifies payment and reservation validity.
+12. MySQL transaction confirms the reservation, records payment success, creates the booking, and inserts an outbox event.
+13. Outbox publisher sends the event to Kafka.
+14. Kafka consumers process notifications, ticket generation, and analytics asynchronously.
+15. Expiry workers release inventory from reservations that were not paid before expiration.
+
+### 16.3 Core Design Principles
+
+- MySQL is the authoritative source of truth for inventory and bookings.
+- Atomic conditional updates prevent inventory from becoming negative.
+- Inventory bucketing reduces contention on a single inventory row.
+- Database transactions keep inventory and reservation changes consistent.
+- Idempotency prevents duplicate reservations.
+- Payment verification happens on the backend.
+- Transactional outbox prevents committed booking events from being lost.
+- Kafka handles asynchronous processing.
+- Redis reduces unnecessary database reads and supports rate limiting.
+- Background workers handle reservation expiry and recovery.
+- Monitoring and alerting help identify failures during peak traffic.
+
+### 16.4 Expected Outcome
+
+The proposed architecture is designed to allocate a maximum of 10,000 tickets without overselling while handling high-concurrency reservation attempts.
+
+The target of processing the flash sale within 3 seconds must be validated through realistic load testing and infrastructure capacity planning.
+
+The architecture prioritizes inventory consistency, payment correctness, fault tolerance, and horizontal scalability.
+```
